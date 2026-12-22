@@ -12,6 +12,7 @@ reports every problem in every file at once, including expressions that do not c
 | `flags.yaml` | no | unordered conditions |
 | `segments.yaml` | no | cohort membership or labels |
 | `constants.yaml` | no | lookup tables available to every expression |
+| `streams.yaml` | no | write-once stores of item batches, such as session telemetry |
 
 Keys (`key:` fields) are snake_case identifiers. Fact and segment keys become columns
 of the generated views, so they must be distinct from each other and from the fixed
@@ -167,6 +168,105 @@ levelThresholds: [0, 100, 250, 500, 1000]
 
 Names must be valid variable names and may not be `meta`, `entry` or `stores`.
 
+## streams.yaml
+
+A list. A stream is a DataStore whose keys are written once and never change, each value
+holding a batch of items for many players: one key per server flush, say, holding the
+sessions that ended since the last flush. rbx-pulse reads each key once, stores every
+item, and extracts every number in it without further config. It never writes or
+deletes; keys are emptied by whatever else owns the store.
+
+```yaml
+- name: SessionLog_v1
+  alias: sessions
+  envelope: raw
+  discovery:
+    prefix: "{date}/"              # keys look like 2027-01-15/<server>/<n>
+    lookbackDays: 1
+  items: sessions                  # the list inside each value; the rest is $batch
+  item:
+    id: 'session & ":" & part'
+    userId: userId
+    start: { expr: startedAt, unit: seconds }
+    end: { expr: endedAt, unit: seconds }
+    group: session
+    seq: part
+    final: final
+  test: '$contains($batch.server, /^studio-/)'
+  includeTest: false
+  flatten:
+    exclude: [userId, session, part, startedAt, endedAt, final]
+  rollup:
+    default: sum
+    rules:
+      - { path: "*Start", fn: first }
+      - { path: "*End", fn: last }
+      - { path: "wallet.*.start", fn: first }
+      - { path: "wallet.*.end", fn: last }
+  events:
+    - key: session_events
+      unit: seconds
+      expr: 'events.{"type": kind, "ts": $$.joinedAt + t * 60, "attrs": $}'
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `name` | required | DataStore name as registered in the game. Not also a datastore in `game.yaml`. |
+| `scope` | `global` | DataStore scope. |
+| `alias` | required | The stream's name in the database (the `stream` column) and for `--stream`. |
+| `envelope` | `raw` | As for datastores. |
+| `discovery` | list the whole store | How keys are found; see below. |
+| `items` | none | Dotted path of the item list inside each value. The rest of the value is the batch header, bound as `$batch`. Omit when the value is itself the list, or a single item. A map of items is read as its values. |
+| `item` | required | Expressions giving each item's identity and columns; see below. |
+| `test` | none | Condition marking an item as test data (`is_test`). |
+| `includeTest` | `false` | Keep test items, flagged. When false they are counted per key (`skipped_test`) and not stored. Changing it later takes `pulse sync --stream <alias> --refetch --full`. |
+| `flatten` | every leaf | Which leaves become values; see below. |
+| `rollup` | sum everything | How a group combines its items' values; see below. |
+| `events` | none | `{key, expr, unit}`: lists inside each item to keep as `stream_event` rows. `expr` yields `{type, ts, data?, attrs?}` objects, like the events fact shape. |
+
+### discovery
+
+| Field | Default | Meaning |
+|---|---|---|
+| `prefix` | none | Key prefix to list by, with `{date}` standing for a UTC day as `yyyy-mm-dd`. Each run lists the days from the previous run's last day, less `lookbackDays`, through today. Without a prefix every run lists the whole store, which grows until the store is emptied. |
+| `lookbackDays` | `1` | Days to list again, for keys that land after their day was listed. |
+| `firstDate` | none | Where the first run starts. Without it the first run lists the whole store. |
+
+### item
+
+| Field | Default | Meaning |
+|---|---|---|
+| `id` | required | Identity of an item within the stream. A repeated id replaces the stored item when its content differs, so a retried write stores once. |
+| `userId` | none | The player, joining items to `player` and the profile views. |
+| `start`, `end` | none | `{expr, unit}`: when the item began and ended. |
+| `group` | none | Items with the same group value are parts of one whole, combined into `stream_group`. |
+| `seq` | none | Order within the group (1, 2, 3 ...). Gaps are reported as `missing`. |
+| `final` | none | Truthy on the group's last item; a group with one is `complete`. |
+
+### flatten and rollup
+
+`flatten` takes `include` and `exclude`; `rollup` takes `default` and `rules`.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `include` | every leaf | Path globs; only matching leaves are stored. |
+| `exclude` | none | Path globs to leave out, with everything below them. |
+| `default` | `sum` | How a group combines its items' numbers: `sum`, `first`, `last`, `min`, `max`. |
+| `rules` | none | A list of `{path, fn}`; the first whose `path` glob matches decides the `fn`. Text values keep the first (`first`) or the latest (anything else). |
+
+Every expression is JSONata evaluated against one item, with `$batch` (the header),
+`$key` (the entry key), `$entry` (`createTime`, `revisionCreateTime`) and every constant
+bound. `$$` is the item itself, which reaches item fields from inside a list.
+
+Flattening stores every scalar leaf of an item as a `stream_value` row keyed by its path:
+`{wallet: {gold: {ins: {Quest: 15}}}}` becomes path `{wallet,gold,ins,Quest}` = 15.
+Strings go to `text`, numbers and booleans (1/0) to `num`. Lists of numbers are indexed
+by position (`fps.world.0`). Lists of objects are records rather than measurements and
+are left to `events`. An empty list contributes nothing, which is also how an empty Lua
+table that was meant as a map should read. A path glob is dotted segments where `*`
+matches within a segment (`*Start`, `wallet.*.end`) and a segment of `**` matches any
+number of segments (`client.**`).
+
 ## What changes when config changes
 
 | Edited | Effect on the next `pulse extract` or `pulse run` |
@@ -174,5 +274,6 @@ Names must be valid variable names and may not be `meta`, `entry` or `stores`.
 | `facts.yaml`, `segments.yaml`, `constants.yaml` | Every version is re-extracted. Views are regenerated. |
 | `milestones.yaml`, `flags.yaml` | Every player is re-derived. Milestones from the old config are discarded. |
 | `game.yaml` datastores | A paused sync run is abandoned and a fresh one started. A newly added datastore gets a full listing; other datastores stay incremental. Players who have the new store get their history rebuilt with it. |
+| `streams.yaml` | Every item of a stream whose item, test, flatten, rollup or events settings changed is re-extracted, and its groups recombined. Changing `item.id` applies to keys read from then on. `discovery` and `includeTest` act at sync. |
 
-Snapshots are never affected by config changes.
+Snapshots and stored stream items are never affected by config changes.

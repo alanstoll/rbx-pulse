@@ -17,6 +17,7 @@ import { writeOrderedIndex, lastLoginIndex } from './demo/dataset.js';
 import { assembleProfiles, extractProfiles, applyViews, deriveProfiles, composeDocument, type StorePart } from './profile/index.js';
 import { storeAlias, type DatastoreConfig, type PulseConfig } from './config/schema.js';
 import { configJsonSchemas } from './config/json-schema.js';
+import { extractStreams, splitValue, itemBindings, itemFields, compileStream } from './stream/index.js';
 
 const program = new Command();
 program.name('pulse').description('Config-driven analytics for Roblox DataStore records').version('0.1.0');
@@ -44,6 +45,7 @@ config
       console.log(`ok: ${dir}`);
       console.log(`  universe ${cfg.game.universeId}, ${cfg.game.datastores.length} datastore(s): ${cfg.game.datastores.map((d) => d.name).join(', ')}`);
       console.log(`  ${cfg.facts.length} facts, ${cfg.milestones.length} milestones, ${cfg.flags.length} flags, ${cfg.segments.length} segments`);
+      if (cfg.streams.length) console.log(`  ${cfg.streams.length} stream(s): ${cfg.streams.map((s) => `${s.alias} (${s.name})`).join(', ')}`);
     } catch (err) {
       fail(err);
     }
@@ -86,7 +88,7 @@ program
   .command('extract')
   .description('Assemble profile versions from snapshots and extract facts defined in config')
   .option('-c, --config <dir>', 'config directory')
-  .option('--rebuild', 'drop and rebuild all profile versions and facts (events are kept)', false)
+  .option('--rebuild', 'drop and rebuild all profile versions and facts (events are kept), and every stream item', false)
   .option('--user <id>', 'only this player')
   .option('--database-url <url>', 'overrides DATABASE_URL')
   .action(async (o: { config?: string; rebuild: boolean; user?: string; databaseUrl?: string }) => {
@@ -305,10 +307,12 @@ program
   .option('--full', 'list every key even when a last-login index is configured', false)
   .option('--since <time>', 'fetch only players the last-login index reports active since this ISO time')
   .option('--limit <n>', 'stop after n keys per datastore and leave the run paused (testing)')
-  .option('--datastore <name...>', 'only sync these datastores')
+  .option('--datastore <name...>', 'only sync these datastores (and no streams unless --stream is given)')
+  .option('--stream <alias...>', 'only sync these streams (and no datastores unless --datastore is given)')
+  .option('--refetch', 'streams: fetch keys again even when they were read before', false)
   .option('--ignore-window', 'ignore the configured time-of-day window', false)
   .option('--database-url <url>', 'overrides DATABASE_URL')
-  .action(async (o: { config?: string; fresh: boolean; full: boolean; since?: string; limit?: string; datastore?: string[]; ignoreWindow: boolean; databaseUrl?: string }) => {
+  .action(async (o: { config?: string; fresh: boolean; full: boolean; since?: string; limit?: string; datastore?: string[]; stream?: string[]; refetch: boolean; ignoreWindow: boolean; databaseUrl?: string }) => {
     const since = o.since === undefined ? undefined : new Date(o.since);
     if (since && Number.isNaN(since.getTime())) fail(new Error(`--since: not a date/time: ${o.since}`));
     const ctx = await openCloudContext(o.config, o.databaseUrl);
@@ -324,6 +328,8 @@ program
         since,
         limit: o.limit ? Number(o.limit) : undefined,
         datastores: o.datastore,
+        streams: o.stream,
+        refetch: o.refetch,
         signal: ctx.signal,
         ignoreWindow: o.ignoreWindow,
       });
@@ -346,6 +352,12 @@ async function openCloudContext(configDir: string | undefined, databaseUrl: stri
   const apiKey = process.env[cfg.game.apiKeyEnv];
   if (!apiKey) fail(new Error(`environment variable ${cfg.game.apiKeyEnv} is not set (see game.yaml apiKeyEnv)`));
   const pool = createPool(databaseUrl);
+  try {
+    await new SyncStore(pool).claimUniverse(cfg.game.universeId);
+  } catch (err) {
+    await pool.end();
+    fail(err);
+  }
   const limiter = new RateLimiter({ maxPerMinute: cfg.game.sync.maxRequestsPerMinute, budgetFraction: cfg.game.sync.budgetFraction });
   const client = new OpenCloudClient({ baseUrl: cfg.game.baseUrl, apiKey, universeId: cfg.game.universeId, limiter, log: logger.info });
   const controller = new AbortController();
@@ -367,6 +379,11 @@ async function extractPipeline(pool: ReturnType<typeof createPool>, cfg: Awaited
   logger.info(`derive: ${d.playersProcessed} players, ${d.eventsCreated} milestone/flag events, ${d.deltasWritten} stat deltas`);
   const v = await applyViews(pool, cfg);
   if (v.changed) logger.info('views regenerated');
+  if (cfg.streams.length) {
+    const st = await extractStreams(pool, cfg, logger, { rebuild: opts.rebuild });
+    logger.info(`streams: ${st.items} items extracted, ${st.values} values, ${st.events} events, ${st.groups} groups, ${Object.keys(st.errors).length} definitions with errors`);
+    for (const [k, m] of Object.entries(st.errors)) logger.warn(`stream ${k}: ${m}`);
+  }
 }
 
 program
@@ -464,6 +481,9 @@ program
         for (const [name, d] of Object.entries(s.datastores ?? {})) {
           if (Object.keys(s.datastores ?? {}).length > 1) console.log(`      ${name} (${d.mode ?? 'full'}): listed ${d.listed}  checked ${d.checked}  changed ${d.changed}  missing ${d.missing}  absent ${d.absent}`);
         }
+        for (const [alias, d] of Object.entries(s.streams ?? {})) {
+          console.log(`      stream ${alias}: listed ${d.listed}  fetched ${d.fetched}  new items ${d.items}  replaced ${d.replaced}  test skipped ${d.skippedTest}  errors ${d.errors}`);
+        }
       }
     } catch (err) {
       fail(err);
@@ -483,11 +503,77 @@ program
     const pool = createPool(o.databaseUrl);
     try {
       const r = await new SyncStore(pool).purge(Number(userId));
-      console.log(`purged user ${userId}: ${r.snapshots} snapshots, ${r.observations} observations, ${r.player} player row`);
+      console.log(`purged user ${userId}: ${r.snapshots} snapshots, ${r.observations} observations, ${r.player} player row, ${r.streamItems} stream items`);
     } catch (err) {
       fail(err);
     } finally {
       await pool.end();
+    }
+  });
+
+// ---------------------------------------------------------------- streams
+const streams = program.command('streams').description('Write-once stores of item batches (streams.yaml)');
+
+streams
+  .command('status')
+  .description('What has been read and extracted for each stream')
+  .option('--database-url <url>', 'overrides DATABASE_URL')
+  .action(async (o: { databaseUrl?: string }) => {
+    const pool = createPool(o.databaseUrl);
+    try {
+      const r = await pool.query<{ stream: string; batches: string; first_key: string; last_key: string; last_fetch: Date | null; items: string; test_items: string; skipped: string; pending: string; groups: string; complete: string }>(
+        `SELECT b.stream, count(*) AS batches, min(b.key) AS first_key, max(b.key) AS last_key, max(b.fetched_at) AS last_fetch, sum(b.skipped_test) AS skipped,
+                (SELECT count(*) FROM stream_item i WHERE i.stream = b.stream) AS items,
+                (SELECT count(*) FROM stream_item i WHERE i.stream = b.stream AND i.is_test) AS test_items,
+                (SELECT count(*) FROM stream_item i WHERE i.stream = b.stream AND i.extracted_hash IS NULL) AS pending,
+                (SELECT count(*) FROM stream_group g WHERE g.stream = b.stream) AS groups,
+                (SELECT count(*) FROM stream_group g WHERE g.stream = b.stream AND g.complete) AS complete
+           FROM stream_batch b GROUP BY b.stream ORDER BY b.stream`,
+      );
+      if (!r.rows.length) console.log('no stream has been read yet (configure streams.yaml, then pulse sync)');
+      for (const x of r.rows) {
+        console.log(`${x.stream}: ${x.batches} keys (${x.first_key} .. ${x.last_key}), last read ${x.last_fetch?.toISOString() ?? '-'}`);
+        console.log(`  ${x.items} items (${x.test_items} test, ${x.skipped} test items skipped), ${x.pending} awaiting extract, ${x.groups} groups (${x.complete} complete)`);
+      }
+    } catch (err) {
+      fail(err);
+    } finally {
+      await pool.end();
+    }
+  });
+
+streams
+  .command('preview <file>')
+  .description("Split a stream value saved as JSON and show what each item yields under the stream's config")
+  .requiredOption('-s, --stream <alias>', 'stream alias from streams.yaml')
+  .option('-c, --config <dir>', 'config directory')
+  .option('-k, --key <key>', 'the entry key, bound as $key', 'preview')
+  .option('--values', 'list every flattened value', false)
+  .action(async (file: string, o: { stream: string; config?: string; key: string; values: boolean }) => {
+    try {
+      const cfg = await loadConfig(resolveConfigDir(o.config));
+      const s = cfg.streams.find((x) => x.alias === o.stream);
+      if (!s) throw new Error(`no stream "${o.stream}" in streams.yaml`);
+      const cs = compileStream(s, cfg.constants);
+      const value = JSON.parse(await readFile(path.resolve(file), 'utf8')) as unknown;
+      const { header, items } = splitValue(s, value);
+      const bindings = itemBindings(header, o.key, {}, cfg.constants);
+      console.log(`header: ${JSON.stringify(header)}`);
+      console.log(`${items.length} item(s)`);
+      for (const item of items) {
+        const f = await itemFields(cs, item, bindings);
+        const kept = f.isTest && !s.includeTest ? ' (test: dropped at sync)' : f.isTest ? ' (test)' : '';
+        console.log(`\n${f.itemId}${kept}`);
+        console.log(`  user ${f.userId ?? '-'}  group ${f.groupId ?? '-'}  seq ${f.seq ?? '-'}  final ${f.isFinal}  ${f.startAt?.toISOString() ?? '?'} .. ${f.endAt?.toISOString() ?? '?'}`);
+        console.log(`  ${f.values.length} values, ${f.events.length} events`);
+        if (o.values) for (const v of f.values) console.log(`    ${v.path.join('.')} = ${v.num ?? JSON.stringify(v.text)}`);
+        const byType = new Map<string, number>();
+        for (const e of f.events) byType.set(`${e.key}:${e.type}`, (byType.get(`${e.key}:${e.type}`) ?? 0) + 1);
+        for (const [t, n] of byType) console.log(`    event ${t} x${n}`);
+        for (const [k, m] of Object.entries(f.errors)) console.log(`  error in ${k}: ${m}`);
+      }
+    } catch (err) {
+      fail(err);
     }
   });
 

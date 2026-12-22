@@ -166,6 +166,100 @@ export const segmentSchema = z
   });
 export type SegmentConfig = z.infer<typeof segmentSchema>;
 
+/** A JSONata expression yielding a time, and the unit of the number it yields. */
+export const timeExprSchema = z.object({
+  expr: z.string().min(1),
+  unit: timeUnit.default('seconds'),
+});
+
+/** How an item's values combine into its group's value. */
+export const rollupFn = z.enum(['sum', 'first', 'last', 'min', 'max']);
+export type RollupFn = z.infer<typeof rollupFn>;
+
+/** A dotted path glob over flattened value paths: `*` within a segment, `**` for any segments. */
+export const pathGlob = z.string().min(1).regex(/^[^.]+(\.[^.]+)*$/, 'must be dotted path segments, e.g. "economy.*.start" or "client.**"');
+
+export const streamSchema = z.object({
+  /** DataStore name as registered in the game. */
+  name: z.string().min(1),
+  scope: z.string().min(1).default('global'),
+  /** The stream's name in the database (the `stream` column) and in CLI options. */
+  alias: identifier,
+  /** How to unwrap each stored value. */
+  envelope: envelopePreset.default('raw'),
+  /** How keys are found. Keys are written once and never change, so known keys are never fetched again. */
+  discovery: z
+    .object({
+      /**
+       * Key prefix to list by, with a `{date}` placeholder for a UTC day (yyyy-mm-dd), e.g.
+       * "{date}/". Each run lists the days since the previous run's last day (less
+       * `lookbackDays`) through today. Without it every run lists the whole store.
+       */
+      prefix: z.string().regex(/\{date\}/, 'prefix must contain {date}').optional(),
+      /** Days before the previous run's last day to list again, for keys that land late. */
+      lookbackDays: z.number().int().nonnegative().default(1),
+      /** First day to list when no run has listed this stream yet; without it the first run lists the whole store. */
+      firstDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'must be yyyy-mm-dd').optional(),
+    })
+    .prefault({}),
+  /**
+   * Dotted path of the item array inside each value, e.g. "sessions". The rest of the
+   * value is kept as the batch header (`$batch`). Omit when the value is itself the item
+   * array, or a single item.
+   */
+  items: z
+    .string()
+    .regex(/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/, 'must be a field name or dotted path')
+    .optional(),
+  /** JSONata expressions evaluated against each item, with `$batch`, `$key` and `$entry` bound. */
+  item: z.object({
+    /** Unique identity of the item within the stream; a repeated id replaces the stored item. */
+    id: z.string().min(1),
+    /** Player user id, joining items to `player` and the profile views. */
+    userId: z.string().min(1).optional(),
+    start: timeExprSchema.optional(),
+    end: timeExprSchema.optional(),
+    /** Items with the same group value are parts of one whole (a session's segments). */
+    group: z.string().min(1).optional(),
+    /** Order of an item within its group (1, 2, 3 ...). */
+    seq: z.string().min(1).optional(),
+    /** Truthy on the group's last item. */
+    final: z.string().min(1).optional(),
+  }),
+  /** JSONata condition marking an item as test data (`is_test`). */
+  test: z.string().min(1).optional(),
+  /** Keep test items (flagged `is_test`). When false they are counted and dropped at sync. */
+  includeTest: z.boolean().default(false),
+  /** Which leaves of each item become `stream_value` rows. Default: every scalar leaf. */
+  flatten: z
+    .object({
+      include: z.array(pathGlob).optional(),
+      exclude: z.array(pathGlob).default([]),
+    })
+    .prefault({}),
+  /** How item values combine into group values. The first matching rule wins. */
+  rollup: z
+    .object({
+      default: rollupFn.default('sum'),
+      rules: z.array(z.object({ path: pathGlob, fn: rollupFn })).default([]),
+    })
+    .prefault({}),
+  /**
+   * Lists inside each item to harvest as `stream_event` rows. `expr` yields an array of
+   * `{type, ts, data?, attrs?}` objects, like the events fact shape.
+   */
+  events: z
+    .array(
+      z.object({
+        key: identifier,
+        expr: z.string().min(1),
+        unit: timeUnit.default('seconds'),
+      }),
+    )
+    .default([]),
+});
+export type StreamConfig = z.infer<typeof streamSchema>;
+
 /** A JSONata variable name (used for constants bindings). camelCase is fine here. */
 export const bindingName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'must be a valid variable name (letters, digits, underscores)');
 
@@ -179,5 +273,6 @@ export const pulseConfigSchema = z.object({
   milestones: z.array(milestoneSchema).default([]),
   flags: z.array(flagSchema).default([]),
   segments: z.array(segmentSchema).default([]),
+  streams: z.array(streamSchema).default([]),
 });
 export type PulseConfig = z.infer<typeof pulseConfigSchema>;

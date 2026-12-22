@@ -1,0 +1,234 @@
+{
+  "$id": "https://github.com/knightav/rbx-pulse/schema/streams.json",
+  "title": "rbx-pulse streams.yaml",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "type": "string",
+        "minLength": 1
+      },
+      "scope": {
+        "default": "global",
+        "type": "string",
+        "minLength": 1
+      },
+      "alias": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_]{0,62}$"
+      },
+      "envelope": {
+        "default": "raw",
+        "type": "string",
+        "enum": [
+          "raw",
+          "documentservice"
+        ]
+      },
+      "discovery": {
+        "default": {},
+        "type": "object",
+        "properties": {
+          "prefix": {
+            "type": "string",
+            "pattern": "\\{date\\}"
+          },
+          "lookbackDays": {
+            "default": 1,
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "firstDate": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          }
+        }
+      },
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+      },
+      "item": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "userId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "start": {
+            "type": "object",
+            "properties": {
+              "expr": {
+                "type": "string",
+                "minLength": 1
+              },
+              "unit": {
+                "default": "seconds",
+                "type": "string",
+                "enum": [
+                  "seconds",
+                  "millis"
+                ]
+              }
+            },
+            "required": [
+              "expr"
+            ]
+          },
+          "end": {
+            "type": "object",
+            "properties": {
+              "expr": {
+                "type": "string",
+                "minLength": 1
+              },
+              "unit": {
+                "default": "seconds",
+                "type": "string",
+                "enum": [
+                  "seconds",
+                  "millis"
+                ]
+              }
+            },
+            "required": [
+              "expr"
+            ]
+          },
+          "group": {
+            "type": "string",
+            "minLength": 1
+          },
+          "seq": {
+            "type": "string",
+            "minLength": 1
+          },
+          "final": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "test": {
+        "type": "string",
+        "minLength": 1
+      },
+      "includeTest": {
+        "default": false,
+        "type": "boolean"
+      },
+      "flatten": {
+        "default": {},
+        "type": "object",
+        "properties": {
+          "include": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^.]+(\\.[^.]+)*$"
+            }
+          },
+          "exclude": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^.]+(\\.[^.]+)*$"
+            }
+          }
+        }
+      },
+      "rollup": {
+        "default": {},
+        "type": "object",
+        "properties": {
+          "default": {
+            "default": "sum",
+            "type": "string",
+            "enum": [
+              "sum",
+              "first",
+              "last",
+              "min",
+              "max"
+            ]
+          },
+          "rules": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^[^.]+(\\.[^.]+)*$"
+                },
+                "fn": {
+                  "type": "string",
+                  "enum": [
+                    "sum",
+                    "first",
+                    "last",
+                    "min",
+                    "max"
+                  ]
+                }
+              },
+              "required": [
+                "path",
+                "fn"
+              ]
+            }
+          }
+        }
+      },
+      "events": {
+        "default": [],
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,62}$"
+            },
+            "expr": {
+              "type": "string",
+              "minLength": 1
+            },
+            "unit": {
+              "default": "seconds",
+              "type": "string",
+              "enum": [
+                "seconds",
+                "millis"
+              ]
+            }
+          },
+          "required": [
+            "key",
+            "expr"
+          ]
+        }
+      }
+    },
+    "required": [
+      "name",
+      "alias",
+      "item"
+    ]
+  }
+}

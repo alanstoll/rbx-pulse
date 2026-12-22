@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Streams** (`streams.yaml`): stores whose keys are written once, each holding a
+  batch of items for many players, such as session telemetry. Sync reads each key once
+  (listing day by day through a dated key prefix, or the whole store) and stores every
+  item, upserted on a configured id. Extract flattens each item into one row per scalar
+  leaf (`stream_value`) with no per-field config, harvests lists as `stream_event`, and
+  combines items sharing a group into `stream_group` / `stream_group_value` by path-glob
+  rollup rules. A configured `test` condition flags items; `includeTest` keeps them.
+  New commands `pulse streams status` and `pulse streams preview`; `pulse sync --stream`
+  and `--refetch`; purge covers stream items. Schema 0.2.0.
+- **Tenants**: a database records the universe it holds (`tenant`) on the first sync
+  and refuses a config for another universe.
+
 - **Sync**: an incremental run falls back to a full listing when the last-login index
   is empty, missing, or newer than the cutoff, so the index can be configured before
   the game writes it. The mock server now lists a missing ordered datastore as empty,

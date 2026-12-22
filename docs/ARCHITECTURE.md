@@ -42,6 +42,31 @@ and computes the change in every counter and gauge between consecutive versions.
 **Views** regenerate `v_player_current` and `v_player_history`, one column per scalar
 fact and per segment, so dashboards and ad hoc SQL read naturally.
 
+## Streams
+
+A stream is a store of another shape: keys written once and never changed, each value a
+batch of items for many players (one key per server flush of session telemetry, say).
+
+```
+Open Cloud --> sync --> stream_batch, stream_item --> extract --> stream_value, stream_event --> stream_group, stream_group_value
+```
+
+**Sync** lists the stream's keys, all of them or day by day through a dated prefix,
+and fetches only keys without a `stream_batch` row. Each value is split into a header
+(kept on the batch) and items. Every item is stored whole, upserted on its configured id
+so a retried write stores once. Test items are dropped here unless configured to be kept.
+
+**Extract** evaluates each item's configured columns (player, group, sequence, times,
+test flag) and flattens it: every scalar leaf becomes a `stream_value` row keyed by its
+path, with no per-field config, so a map key the game adds tomorrow is queryable
+tomorrow. Lists of records are harvested as events by expression. Items sharing a group
+are combined into `stream_group` and `stream_group_value` by path-glob rollup rules
+(sum by default; first, last, min, max). Extraction is incremental by a hash of the
+stream's config; stored items are the source of truth and the rest is rebuildable.
+
+Streams do not feed profile versions. They join to players by `user_id`, and to the
+player's state at the time through `v_player_history`.
+
 ## The document
 
 Expressions see one JSON document per profile version: the primary datastore's stored
@@ -104,12 +129,16 @@ re-derives every player. Snapshots are never touched by config changes.
 - Overwritten revisions are retained for about 30 days. `backfill` reads them into
   earlier snapshots for recently active players.
 - Deleted entries are not detected. A purged or reset record keeps its last snapshot.
+- The v2 entries list filters by key prefix (`id.startsWith`), which is how a stream's
+  dated keys are listed one day at a time.
 
 ## Tenants and schema
 
 One Postgres server, one database per tenant: `pulse` for the operator's game,
-`pulse_demo` for the turn-key demo, `pulse_test` for the integration suites. The code
-only ever sees a connection URL. The schema is a single `db/schema.sql` for fresh
+`pulse_demo` for the turn-key demo, `pulse_test` for the integration suites, and one
+more per extra universe (a development universe, say). The code only ever sees a
+connection URL; the first sync records the database's universe in `tenant` and later
+syncs refuse a config for any other. The schema is a single `db/schema.sql` for fresh
 databases plus one migration file per release for existing ones; `db/README.md` has
 the rules.
 

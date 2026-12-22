@@ -5,6 +5,8 @@ import { canonicalJson } from './hash.js';
 import { OpenCloudClient, OpenCloudError } from './open-cloud.js';
 import { RateLimiter } from './limiter.js';
 import { msUntilOpen } from './window.js';
+import { StreamStore } from '../stream/store.js';
+import { emptyStreamStats, planStreamCursor, syncStream, utcDay } from '../stream/sync.js';
 import { SyncStore, emptyStats, emptyDatastoreStats, type DatastoreCursor, type DatastoreStats, type SyncCursor, type SyncStats, type RunStatus } from './store.js';
 
 export interface Logger {
@@ -22,13 +24,17 @@ export interface SyncOptions {
   fresh?: boolean;
   /** Stop after this many keys per datastore (testing); the run is left paused. */
   limit?: number;
-  /** Restrict to these datastore names. */
+  /** Restrict to these datastore names. Given without `streams`, no stream is read. */
   datastores?: string[];
+  /** Restrict to these stream aliases. Given without `datastores`, no datastore is read. */
+  streams?: string[];
+  /** Fetch stream keys again even when they were read before. */
+  refetch?: boolean;
   /** Aborting pauses the run after the current chunk; it resumes next time. */
   signal?: AbortSignal;
   /** Ignore the configured time-of-day window. */
   ignoreWindow?: boolean;
-  /** List every key even when a last-login index is configured. */
+  /** List every key even when a last-login index is configured (streams: ignore the dated prefix). */
   full?: boolean;
   /**
    * Fetch only players the index reports active since this instant, whatever earlier runs
@@ -48,7 +54,8 @@ export interface SyncResult {
 
 /** Identifies "the same sync job" across runs so a paused run can be resumed. */
 export function configHash(config: PulseConfig): string {
-  return createHash('sha256').update(canonicalJson({ universe: config.game.universeId, datastores: config.game.datastores })).digest('hex').slice(0, 16);
+  const streams = config.streams.length ? { streams: config.streams.map((s) => ({ name: s.name, scope: s.scope, alias: s.alias, discovery: s.discovery })) } : {};
+  return createHash('sha256').update(canonicalJson({ universe: config.game.universeId, datastores: config.game.datastores, ...streams })).digest('hex').slice(0, 16);
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -61,6 +68,7 @@ export async function runSync(opts: SyncOptions): Promise<SyncResult> {
   if (opts.since && !config.game.sync.index) throw new Error('--since needs sync.index (a last-login index) in game.yaml');
   if (opts.since && opts.full) throw new Error('--since and --full are mutually exclusive');
 
+  await store.claimUniverse(config.game.universeId);
   await store.pauseStaleRuns();
   let run = opts.fresh ? undefined : await store.findResumable(hash);
   const resumed = Boolean(run);
@@ -102,7 +110,9 @@ export async function runSync(opts: SyncOptions): Promise<SyncResult> {
 
   log.info(`${resumed ? 'resuming' : 'starting'} sync run #${run.id} (config ${hash}) at up to ${limiter.rate} req/min`);
 
-  const targets = config.game.datastores.filter((d) => !opts.datastores || opts.datastores.includes(d.name));
+  const targets = opts.streams && !opts.datastores ? [] : config.game.datastores.filter((d) => !opts.datastores || opts.datastores.includes(d.name));
+  const streamTargets = opts.datastores && !opts.streams ? [] : config.streams.filter((s) => !opts.streams || opts.streams.includes(s.alias));
+  for (const a of opts.streams ?? []) if (!config.streams.some((s) => s.alias === a)) throw new Error(`no stream "${a}" in streams.yaml`);
   let status: RunStatus = 'completed';
   let lastProgress = Date.now();
   const progressEvery = opts.progressIntervalMs ?? 10_000;
@@ -312,6 +322,61 @@ export async function runSync(opts: SyncOptions): Promise<SyncResult> {
         }
       }
     }
+
+    const streamStore = new StreamStore(store.pool);
+    for (const s of streamTargets) {
+      cursor.streams ??= {};
+      stats.streams ??= {};
+      let c = cursor.streams[s.alias];
+      if (!c) {
+        const today = utcDay(clock());
+        c = planStreamCursor(s, today, opts.full ? undefined : await streamStore.listedThrough(s.alias));
+        if (opts.full) delete c.days;
+        cursor.streams[s.alias] = c;
+      }
+      const sstats = (stats.streams[s.alias] ??= emptyStreamStats());
+      if (c.done) continue;
+      log.info(`${s.name}: ${c.days ? `listing ${c.days.length} day(s) ${c.days[0]} .. ${c.days[c.days.length - 1]}` : 'listing every key'}`);
+      let keysThisRun = 0;
+      let lastStreamProgress = Date.now();
+      const stop = await syncStream({
+        stream: s,
+        cursor: c,
+        stats: sstats,
+        client,
+        store: streamStore,
+        runId: run.id,
+        constants: config.constants,
+        concurrency: config.game.sync.concurrency,
+        clock,
+        log,
+        refetch: opts.refetch,
+        save: () => store.saveProgress(run!.id, cursor, syncStats()),
+        countKey: () => {
+          keysThisRun++;
+          if (Date.now() - lastStreamProgress >= progressEvery) {
+            lastStreamProgress = Date.now();
+            log.info(`${s.name}: ${sstats.listed} listed, ${sstats.fetched} fetched, ${sstats.items} items, ${sstats.errors} errors`);
+          }
+        },
+        shouldStop: async () => {
+          if (opts.signal?.aborted) return 'aborted';
+          if (opts.limit !== undefined && keysThisRun >= opts.limit) {
+            stats.limited = true;
+            return `key limit ${opts.limit} reached`;
+          }
+          if (!opts.ignoreWindow) {
+            for (let wait = msUntilOpen(config.game.sync.window); wait > 0; wait = msUntilOpen(config.game.sync.window)) {
+              if (opts.signal?.aborted) return 'aborted';
+              log.info(`outside sync window; sleeping ${Math.round(wait / 60_000)} min`);
+              await sleep(Math.min(wait, 60_000));
+            }
+          }
+          return undefined;
+        },
+      });
+      if (stop) throw new Paused(stop);
+    }
   } catch (err) {
     if (err instanceof Paused) {
       status = 'paused';
@@ -331,6 +396,10 @@ export async function runSync(opts: SyncOptions): Promise<SyncResult> {
       `${finalStats.missing} missing, ${finalStats.absent} absent, ${finalStats.errors} errors, ${finalStats.skippedKeys} skipped keys, ${finalStats.requests} requests, ${finalStats.throttled} throttled, ` +
       `${(finalStats.elapsedMs / 1000).toFixed(1)}s`,
   );
+  for (const s of streamTargets) {
+    const d = finalStats.streams?.[s.alias];
+    if (d) log.info(`  ${s.name} (stream ${s.alias}): ${d.listed} listed, ${d.known} already read, ${d.fetched} fetched, ${d.items} new items, ${d.replaced} replaced, ${d.skippedTest} test items skipped, ${d.missing} missing, ${d.errors} errors`);
+  }
   if (targets.length > 1) {
     for (const ds of targets) {
       const d = finalStats.datastores?.[ds.name];

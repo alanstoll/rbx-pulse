@@ -130,6 +130,57 @@ pulse eval '$count(purchases)' --record samples/record.json --store purchases=sa
 each store's outcome, with `absent` (no entry for a player reached through the index;
 expected) separate from `missing` (a listed key vanished).
 
+## Adding a stream
+
+A stream (`streams.yaml`) is a store whose keys are written once, each holding a batch of
+items: session telemetry flushed by every server, for example. `pulse sync` reads it
+after the datastores, fetching only keys it has not read before; `pulse extract`
+flattens every item into values, harvests its events and combines its groups.
+
+```sh
+pulse streams preview samples/flush.json --stream sessions --values   # what one value yields, offline
+pulse sync --stream sessions                                            # this stream only
+pulse extract
+pulse streams status
+```
+
+Cost per run: one list request per 256 keys (per listed day with a `{date}` prefix),
+plus one read per new key. Without a prefix every run lists the whole store, so give
+day-partitioned keys a prefix. rbx-pulse never deletes; if the store must be emptied,
+something else does it, and keys deleted after they were read cost nothing here.
+
+Query values through `v_stream_value` (per item) and `v_stream_group_value` (per group,
+combined by the rollup rules). Each row carries the path as `key` (`wallet.gold.ins.Quest`)
+and as an array, so dimensions come out positionally:
+
+```sql
+SELECT path[2] AS currency, path[4] AS reason, sum(num)
+  FROM v_stream_group_value
+ WHERE stream = 'sessions' AND NOT is_test AND path[1] = 'wallet' AND path[3] = 'ins'
+   AND start_at >= now() - interval '7 days'
+ GROUP BY 1, 2 ORDER BY 3 DESC;
+```
+
+`user_id` joins to `player` and to `v_player_history` on `start_at` between
+`valid_from` and `valid_to`, which gives each session the player's facts and segments as
+they were when it was played.
+
+## A second universe (development, staging)
+
+One database holds one universe; the first sync claims it in the `tenant` table and a
+config for any other universe is refused. To work against another universe, give it its
+own config directory and database:
+
+```sh
+docker compose exec postgres createdb -U pulse pulse_dev
+pulse db migrate --database-url postgres://pulse:pulse@localhost:5433/pulse_dev
+pulse sync --config config-dev --database-url postgres://pulse:pulse@localhost:5433/pulse_dev
+```
+
+`config-*/` is gitignored like `config/`. The config's `apiKeyEnv` names the variable
+holding that universe's key. Studio playtests only write to development universes, so
+that is where `includeTestPlayers` and a stream's `includeTest` are usually turned on.
+
 ## Backfill from revision history
 
 Roblox keeps prior revisions of an entry for about 30 days after they are overwritten.
@@ -148,7 +199,8 @@ use `--refresh-days 90` to refresh older rows.
 ## Purging a player
 
 `pulse purge <userId> --yes` removes every stored trace: snapshots, observations,
-profile versions, facts, events, milestones, deltas, segment rows and the player row.
+profile versions, facts, events, milestones, deltas, segment rows, the player row, and
+the player's stream items with their values, events and groups.
 Use it to honour deletion requests forwarded by Roblox.
 
 ## Upgrading

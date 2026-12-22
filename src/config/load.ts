@@ -9,6 +9,7 @@ import {
   gameSchema,
   milestoneSchema,
   segmentSchema,
+  streamSchema,
   pulseConfigSchema,
   storeAlias,
   type PulseConfig,
@@ -36,6 +37,7 @@ const FILES = {
   flags: { file: 'flags.yaml', schema: flagSchema, required: false, list: true },
   segments: { file: 'segments.yaml', schema: segmentSchema, required: false, list: true },
   constants: { file: 'constants.yaml', schema: constantsSchema, required: false, list: false },
+  streams: { file: 'streams.yaml', schema: streamSchema, required: false, list: true },
 } as const;
 
 async function exists(p: string): Promise<boolean> {
@@ -180,6 +182,27 @@ export async function loadConfig(dir: string): Promise<PulseConfig> {
   config.segments.forEach((s, i) => {
     const expr = s.boolean ?? s.label ?? '';
     checkExpr(expr, 'segments.yaml', `[${i}] (${s.key})`, issues);
+  });
+
+  const streamAliases = new Map<string, number>();
+  const streamNames = new Set(config.game.datastores.map((d) => `${d.name}\u0000${d.scope}`));
+  config.streams.forEach((s, i) => {
+    const at = (p: string) => `[${i}].${p} (${s.alias})`;
+    const prev = streamAliases.get(s.alias);
+    if (prev !== undefined) issues.push({ file: 'streams.yaml', path: `[${i}].alias`, message: `duplicate stream alias "${s.alias}" (first defined at [${prev}])` });
+    else streamAliases.set(s.alias, i);
+    if (streamNames.has(`${s.name}\u0000${s.scope}`)) issues.push({ file: 'streams.yaml', path: `[${i}].name`, message: `"${s.name}" is also configured as a datastore in game.yaml` });
+    for (const [k, expr] of Object.entries({ id: s.item.id, userId: s.item.userId, group: s.item.group, seq: s.item.seq, final: s.item.final, start: s.item.start?.expr, end: s.item.end?.expr })) {
+      if (expr) checkExpr(expr, 'streams.yaml', at(`item.${k}`), issues);
+    }
+    if (s.test) checkExpr(s.test, 'streams.yaml', at('test'), issues);
+    if (!s.item.group && (s.item.seq || s.item.final)) issues.push({ file: 'streams.yaml', path: at('item'), message: 'seq and final order items within a group; set item.group too' });
+    const eventKeys = new Set<string>();
+    s.events.forEach((e, j) => {
+      if (eventKeys.has(e.key)) issues.push({ file: 'streams.yaml', path: at(`events[${j}].key`), message: `duplicate events key "${e.key}"` });
+      eventKeys.add(e.key);
+      checkExpr(e.expr, 'streams.yaml', at(`events[${j}].expr`), issues);
+    });
   });
 
   if (issues.length) throw new ConfigError(issues);

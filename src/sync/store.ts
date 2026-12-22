@@ -1,6 +1,7 @@
 import type { Pool } from '../db/client.js';
 import { contentHash } from './hash.js';
 import type { Entry } from './open-cloud.js';
+import type { StreamCursor, StreamStats } from '../stream/sync.js';
 
 export type RunStatus = 'running' | 'paused' | 'completed' | 'failed';
 
@@ -24,6 +25,8 @@ export interface DatastoreCursor {
 
 export interface SyncCursor {
   datastores: Record<string, DatastoreCursor>;
+  /** Per stream alias. */
+  streams?: Record<string, StreamCursor>;
 }
 
 /** Counters kept per datastore and, summed, for the run. */
@@ -49,6 +52,8 @@ export interface SyncStats extends DatastoreStats {
   elapsedMs: number;
   limited?: boolean;
   datastores?: Record<string, DatastoreStats>;
+  /** Per stream alias. */
+  streams?: Record<string, StreamStats>;
 }
 
 export const emptyDatastoreStats = (): DatastoreStats => ({ listed: 0, checked: 0, changed: 0, unchanged: 0, missing: 0, absent: 0, errors: 0, skippedKeys: 0 });
@@ -71,7 +76,20 @@ export interface RecordResult {
 
 /** All database access for the sync stage. */
 export class SyncStore {
-  constructor(private readonly pool: Pool) {}
+  constructor(readonly pool: Pool) {}
+
+  /**
+   * Bind this database to one universe: the first call claims it, later calls with another
+   * universe are refused. Guards against pointing one tenant's config at another's database.
+   */
+  async claimUniverse(universeId: string): Promise<void> {
+    await this.pool.query(`INSERT INTO tenant (universe_id) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM tenant)`, [universeId]);
+    const r = await this.pool.query<{ universe_id: string }>(`SELECT universe_id FROM tenant`);
+    const other = r.rows.find((x) => x.universe_id !== universeId);
+    if (other) {
+      throw new Error(`this database holds universe ${other.universe_id}, but the config is for universe ${universeId}; use that universe's database (--database-url)`);
+    }
+  }
 
   /** Any run left 'running' by a crashed process becomes resumable. */
   async pauseStaleRuns(): Promise<number> {
@@ -226,16 +244,18 @@ export class SyncStore {
     }
   }
 
-  /** Remove every trace of a player. Snapshots and observations cascade. */
-  async purge(userId: number): Promise<{ snapshots: number; observations: number; player: number }> {
+  /** Remove every trace of a player. Snapshots and observations cascade; so do stream values and events. */
+  async purge(userId: number): Promise<{ snapshots: number; observations: number; player: number; streamItems: number }> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
       const s = await client.query(`DELETE FROM snapshot WHERE user_id = $1`, [userId]);
       const o = await client.query(`DELETE FROM observation WHERE user_id = $1`, [userId]);
       const p = await client.query(`DELETE FROM player WHERE user_id = $1`, [userId]);
+      const si = await client.query(`DELETE FROM stream_item WHERE user_id = $1`, [userId]);
+      await client.query(`DELETE FROM stream_group WHERE user_id = $1`, [userId]);
       await client.query('COMMIT');
-      return { snapshots: s.rowCount ?? 0, observations: o.rowCount ?? 0, player: p.rowCount ?? 0 };
+      return { snapshots: s.rowCount ?? 0, observations: o.rowCount ?? 0, player: p.rowCount ?? 0, streamItems: si.rowCount ?? 0 };
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;

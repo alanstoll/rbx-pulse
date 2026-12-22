@@ -4,7 +4,7 @@
  * file). `pulse config schema` writes them to schema/; a test keeps the files current.
  */
 import { z } from 'zod';
-import { constantsSchema, factSchema, flagSchema, gameSchema, milestoneSchema, segmentSchema } from './schema.js';
+import { constantsSchema, factSchema, flagSchema, gameSchema, milestoneSchema, segmentSchema, streamSchema } from './schema.js';
 
 export const CONFIG_FILES = {
   'game.yaml': gameSchema,
@@ -13,6 +13,7 @@ export const CONFIG_FILES = {
   'flags.yaml': z.array(flagSchema),
   'segments.yaml': z.array(segmentSchema),
   'constants.yaml': constantsSchema,
+  'streams.yaml': z.array(streamSchema),
 } as const;
 
 /** Schema file name for a config file: game.yaml -> game.json. */

@@ -189,7 +189,15 @@ export class MockOpenCloud {
 
     if (rawEntry === undefined) {
       // DataStores exist implicitly: listing one nothing was ever written to is an empty page.
-      const { items, next } = this.page(store?.entries ?? [], url, 256);
+      let listed = store?.entries ?? [];
+      const filter = url.searchParams.get('filter');
+      if (filter !== null) {
+        const fm = /^id\.startsWith\(("(?:[^"\\]|\\.)*")\)$/.exec(filter);
+        if (!fm) return this.json(res, 400, { code: 'INVALID_ARGUMENT', message: `unsupported filter: ${filter}` }, rl);
+        const prefix = JSON.parse(fm[1]!) as string;
+        listed = listed.filter((e) => e.key.startsWith(prefix));
+      }
+      const { items, next } = this.page(listed, url, 256);
       return this.json(res, 200, { dataStoreEntries: items.map((e) => ({ path: `${basePath}/${encodeURIComponent(e.key)}`, id: idOf(e.key) })), ...(next ? { nextPageToken: next } : {}) }, rl);
     }
     if (!store) return this.json(res, 404, { code: 'NOT_FOUND', message: 'entry not found' }, rl);

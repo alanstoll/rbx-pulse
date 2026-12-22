@@ -104,10 +104,12 @@ export class OpenCloudClient {
     return `${this.root}/universes/${this.opts.universeId}/ordered-data-stores/${encodeURIComponent(datastore)}/scopes/${encodeURIComponent(scope)}/entries`;
   }
 
-  async listEntries(datastore: string, scope: string, pageToken?: string, maxPageSize = 256): Promise<EntryPage> {
+  /** One page of keys; with `prefix`, only keys starting with it (the v2 `id.startsWith` filter). */
+  async listEntries(datastore: string, scope: string, pageToken?: string, maxPageSize = 256, prefix?: string): Promise<EntryPage> {
     const url = new URL(this.entriesPath(datastore, scope));
     url.searchParams.set('maxPageSize', String(maxPageSize));
     if (pageToken) url.searchParams.set('pageToken', pageToken);
+    if (prefix !== undefined) url.searchParams.set('filter', `id.startsWith(${JSON.stringify(prefix)})`);
     const body = (await this.request(url)) as { dataStoreEntries?: { id: string; path?: string }[]; nextPageToken?: string };
     return {
       ids: (body.dataStoreEntries ?? []).map((e) => entryKey(e, scope)),

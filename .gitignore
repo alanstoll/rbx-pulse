@@ -1,5 +1,7 @@
 # Private game configuration. Never commit your real schema.
 /config/
+# Further tenants' configs (config-dev, config-staging, ...)
+/config-*/
 
 # Generated demo data
 /examples/demo-game/data/
@@ -21,3 +23,7 @@ coverage/
 .vscode/
 .idea/
 *.swp
+/logs/
+
+# Data pulled for others to look at
+/exports/

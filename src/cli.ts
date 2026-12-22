@@ -9,7 +9,8 @@ import { detectEnvelope } from './envelope/index.js';
 import { createPool, demoDatabaseUrl, withDatabaseName } from './db/client.js';
 import { seedDemo } from './demo/seed.js';
 import { migrate } from './db/migrate.js';
-import { generateDataset, tickDataset, generatePurchases, tickPurchases } from './demo/generate.js';
+import { generateDataset, tickDataset, generatePurchases, tickPurchases, type DemoSession } from './demo/generate.js';
+import { sessionLogEntries } from './demo/session-log.js';
 import { readDataset, writeDataset } from './demo/dataset.js';
 import { MockOpenCloud } from './demo/mock-open-cloud.js';
 import { OpenCloudClient, RateLimiter, SyncStore, runSync, backfillRevisions, enrichPlayers } from './sync/index.js';
@@ -613,7 +614,8 @@ demo
       const grafana = `http://localhost:${process.env.PULSE_GRAFANA_PORT ?? '3000'}`;
       console.log(
         `\nDemo ready in database ${s.database}: ${s.players} players (${s.purchasers} with purchases), ${s.runs} weekly syncs from ${s.firstRunAt.toISOString().slice(0, 10)} to ${s.lastRunAt.toISOString().slice(0, 10)},\n` +
-          `${s.snapshots} snapshots, ${s.versions} profile versions, ${s.facts} facts, ${s.events} events, ${s.milestoneEvents} milestone/flag events, ${s.enriched} players enriched.\n\n` +
+          `${s.snapshots} snapshots, ${s.versions} profile versions, ${s.facts} facts, ${s.events} events, ${s.milestoneEvents} milestone/flag events, ${s.enriched} players enriched,\n` +
+          `${s.sessions} sessions of telemetry from ${s.streamKeys} keys (${s.streamItems} segments; ${s.testItemsSkipped} Studio test segments skipped).\n\n` +
           `Open ${grafana} (admin / ${process.env.GRAFANA_ADMIN_PASSWORD ?? 'pulse'}), folder "Pulse", and set the Database dropdown to "pulse-demo".\n` +
           `Any pulse command can inspect it with --database-url ${databaseUrl}\n` +
           `Your real data in DATABASE_URL was not touched.`,
@@ -634,14 +636,19 @@ demo
   .option('--envelope <preset>', 'raw | documentservice', 'documentservice')
   .option('--purchases <name>', 'name of the sparse supplemental purchase store', 'Purchases')
   .option('--purchase-fraction <f>', 'share of players with a purchase record', '0.05')
+  .option('--sessions <name>', 'name of the session telemetry stream (sessions of the last 7 days)', 'SessionLog')
   .option('--now <unix>', 'unix seconds for "now"', String(Math.floor(Date.now() / 1000)))
-  .action(async (o: { players: string; seed: string; out: string; datastore: string; keyTemplate: string; envelope: 'raw' | 'documentservice'; purchases: string; purchaseFraction: string; now: string }) => {
-    const entries = generateDataset({ players: Number(o.players), seed: Number(o.seed), now: Number(o.now), keyTemplate: o.keyTemplate, envelope: o.envelope });
+  .action(async (o: { players: string; seed: string; out: string; datastore: string; keyTemplate: string; envelope: 'raw' | 'documentservice'; purchases: string; purchaseFraction: string; sessions: string; now: string }) => {
+    const recent: DemoSession[] = [];
+    const since = Number(o.now) - 7 * 86_400;
+    const entries = generateDataset({ players: Number(o.players), seed: Number(o.seed), now: Number(o.now), keyTemplate: o.keyTemplate, envelope: o.envelope, onSession: (s) => s.start >= since && recent.push(s) });
     const file = await writeDataset(path.resolve(o.out), o.datastore, entries);
     const idx = await writeOrderedIndex(path.resolve(o.out), 'LastLogin', lastLoginIndex(entries));
     const purchases = generatePurchases(entries, { seed: Number(o.seed) + 1, fraction: Number(o.purchaseFraction) });
     const pfile = await writeDataset(path.resolve(o.out), o.purchases, purchases);
-    console.log(`wrote ${entries.length} entries to ${file}\nwrote last-login index to ${idx}\nwrote ${purchases.length} purchase records to ${pfile}`);
+    const log = sessionLogEntries(recent, { seed: Number(o.seed) + 2 });
+    const sfile = await writeDataset(path.resolve(o.out), o.sessions, log);
+    console.log(`wrote ${entries.length} entries to ${file}\nwrote last-login index to ${idx}\nwrote ${purchases.length} purchase records to ${pfile}\nwrote ${log.length} session telemetry keys to ${sfile}`);
   });
 
 demo
@@ -652,11 +659,14 @@ demo
   .option('-d, --data <dir>', 'dataset directory', DEMO_DIR)
   .option('--datastore <name>', 'datastore name', 'PlayerData')
   .option('--purchases <name>', 'name of the supplemental purchase store (skipped if its dataset does not exist)', 'Purchases')
+  .option('--sessions <name>', 'name of the session telemetry stream (skipped if its dataset does not exist)', 'SessionLog')
   .option('--now <unix>', 'unix seconds for "now"', String(Math.floor(Date.now() / 1000)))
-  .action(async (o: { fraction: string; seed: string; data: string; datastore: string; purchases: string; now: string }) => {
+  .option('--spread-days <n>', 'returning players start playing within this many days before --now; keep it within a day of the last sync, which lists telemetry from the day before its own', '1')
+  .action(async (o: { fraction: string; seed: string; data: string; datastore: string; purchases: string; sessions: string; now: string; spreadDays: string }) => {
     try {
       const entries = await readDataset(path.resolve(o.data), o.datastore);
-      const changed = tickDataset(entries, { fraction: Number(o.fraction), seed: Number(o.seed), now: Number(o.now) });
+      const played: DemoSession[] = [];
+      const changed = tickDataset(entries, { fraction: Number(o.fraction), seed: Number(o.seed), now: Number(o.now), spreadDays: Number(o.spreadDays), onSession: (s) => played.push(s) });
       await writeDataset(path.resolve(o.data), o.datastore, entries);
       await writeOrderedIndex(path.resolve(o.data), 'LastLogin', lastLoginIndex(entries));
       let purchaseNote = '';
@@ -665,6 +675,12 @@ demo
         const n = tickPurchases(purchases, entries, { fraction: Number(o.fraction), seed: Number(o.seed) + 1, now: Number(o.now) });
         await writeDataset(path.resolve(o.data), o.purchases, purchases);
         purchaseNote = `; ${n} purchase records changed or added`;
+      }
+      const log = await readDataset(path.resolve(o.data), o.sessions).catch(() => undefined);
+      if (log) {
+        const keys = sessionLogEntries(played, { seed: Number(o.seed) + 2 });
+        await writeDataset(path.resolve(o.data), o.sessions, [...log, ...keys]);
+        purchaseNote += `; ${keys.length} session telemetry keys written`;
       }
       console.log(`${changed} of ${entries.length} entries changed (last-login index updated)${purchaseNote}`);
     } catch (err) {

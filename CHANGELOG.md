@@ -11,6 +11,11 @@
   rollup rules. A configured `test` condition flags items; `includeTest` keeps them.
   New commands `pulse streams status` and `pulse streams preview`; `pulse sync --stream`
   and `--refetch`; purge covers stream items. Schema 0.2.0.
+- **Demo**: the demo game gains a `SessionLog` stream, session telemetry written by
+  its servers and generated from the same simulated play as the player records, with
+  segmented long sessions, Studio test sessions, crashed servers and retried writes.
+  `demo seed` replays it weekly; `examples/demo-game/sample-session-log.json` is one
+  key's value. A demo tick no longer plays sessions after its `now`.
 - **Tenants**: a database records the universe it holds (`tenant`) on the first sync
   and refuses a config for another universe.
 

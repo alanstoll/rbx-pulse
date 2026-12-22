@@ -54,6 +54,8 @@ describe.skipIf(!url)('phase 5: index sync, backfill, enrich (Postgres integrati
     const demo = await loadConfig(path.resolve('examples/demo-game/config'));
     config = {
       ...demo,
+      // Request counts below are for the player datastores alone; streams have their own suite.
+      streams: [],
       game: {
         ...demo.game,
         baseUrl: `http://localhost:${port}`,

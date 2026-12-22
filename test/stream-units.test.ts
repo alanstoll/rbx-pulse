@@ -200,3 +200,31 @@ describe('streams.yaml validation', () => {
     expect(msg).toMatch(/also configured as a datastore/);
   });
 });
+
+describe('the demo game example', () => {
+  it('sample-session-log.json splits cleanly under the demo config', async () => {
+    const { readFile } = await import('node:fs/promises');
+    const cfg = await loadConfig(path.resolve('examples/demo-game/config'));
+    const s = cfg.streams.find((x) => x.alias === 'sessions')!;
+    const cs = compileStream(s, cfg.constants);
+    const value = JSON.parse(await readFile(path.resolve('examples/demo-game/sample-session-log.json'), 'utf8')) as unknown;
+    const { header, items } = splitValue(s, value);
+    expect(Object.keys(header as object).sort()).toEqual(['dropped', 'flushedAt', 'placeId', 'server', 'v']);
+    expect(items.length).toBeGreaterThanOrEqual(2);
+    const fields = await Promise.all(items.map((it) => itemFields(cs, it, itemBindings(header, 'sample', {}, cfg.constants))));
+    for (const f of fields) {
+      expect(f.errors).toEqual({});
+      expect(f.isTest).toBe(false);
+      expect(f.userId).toBeGreaterThan(0);
+      expect(f.groupId).toBeTruthy();
+      expect(f.startAt!.getTime()).toBeLessThanOrEqual(f.endAt!.getTime());
+      const paths = f.values.map((v) => v.path.join('.'));
+      expect(paths).toContain('wallet.coins.start');
+      expect(paths).toContain('fps.4');
+      for (const excluded of ['userId', 'session', 'part', 'joinedAt', 'startedAt', 'endedAt', 'leftAt', 'final']) expect(paths).not.toContain(excluded);
+    }
+    expect(new Set(fields.map((f) => f.itemId)).size).toBe(fields.length);
+    expect(fields.some((f) => f.seq! > 1)).toBe(true);
+    expect(fields.flatMap((f) => f.events).length).toBeGreaterThan(0);
+  });
+});

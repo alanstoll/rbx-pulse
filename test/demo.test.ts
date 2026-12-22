@@ -2,7 +2,8 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { generateDataset, tickDataset, levelForXp } from '../src/demo/generate.js';
+import { generateDataset, tickDataset, levelForXp, type DemoSession } from '../src/demo/generate.js';
+import { sessionLogEntries } from '../src/demo/session-log.js';
 import { writeDataset } from '../src/demo/dataset.js';
 import { MockOpenCloud } from '../src/demo/mock-open-cloud.js';
 import { unwrap } from '../src/envelope/index.js';
@@ -95,5 +96,66 @@ describe('mock Open Cloud', () => {
     }
     expect(last).toBe(429);
     expect(mock.stats.throttled).toBeGreaterThan(0);
+  });
+});
+
+describe('demo session telemetry', () => {
+  const sessionsOf = () => {
+    const played: DemoSession[] = [];
+    const entries = generateDataset({ ...base, players: 120 });
+    tickDataset(entries, { fraction: 0.5, seed: 9, now: NOW + 7 * 86400, onSession: (s) => played.push(s) });
+    return played;
+  };
+  type Seg = { userId: number; session: string; part: number; startedAt: number; endedAt: number; final?: boolean; wallet: { coins: { ins: { play?: number } | never[] }; xp: { start: number; end: number } } };
+  const segs = (keys: ReturnType<typeof sessionLogEntries>) => keys.flatMap((k) => (k.value as { sessions: Seg[] }).sessions.map((s) => ({ ...s, key: k.key, server: (k.value as { server: string }).server })));
+
+  it('a tick plays nothing after its now', () => {
+    const played = sessionsOf();
+    expect(played.length).toBeGreaterThan(30);
+    expect(Math.max(...played.map((s) => s.start + s.seconds))).toBeLessThanOrEqual(NOW + 7 * 86400);
+  });
+
+  it('is deterministic and keys are <date>/<server>/<n>, numbered per server', () => {
+    const played = sessionsOf();
+    const a = sessionLogEntries(played, { seed: 5 });
+    expect(JSON.stringify(sessionLogEntries(played, { seed: 5 }))).toBe(JSON.stringify(a));
+    for (const k of a) expect(k.key).toMatch(/^\d{4}-\d{2}-\d{2}\/(studio-)?[0-9a-f]+\/\d+$/);
+    const byServer = new Map<string, number[]>();
+    for (const k of a) {
+      const [, server, n] = k.key.split('/');
+      byServer.set(server!, [...(byServer.get(server!) ?? []), Number(n)]);
+    }
+    for (const ns of byServer.values()) expect(ns.sort((x, y) => x - y)).toEqual(ns.map((_, i) => i + 1));
+  });
+
+  it('splits long sessions into segments whose numbers add up to the session', () => {
+    const played = sessionsOf();
+    const all = segs(sessionLogEntries(played, { seed: 5, duplicateFraction: 0, crashFraction: 0, testSessions: 0 }));
+    expect(all.length).toBe(new Set(all.map((s) => `${s.session}:${s.part}`)).size);
+    expect(all.some((s) => s.part > 1)).toBe(true);
+    for (const s of all) expect(s.endedAt - s.startedAt).toBeLessThanOrEqual(35 * 60);
+    const bySession = new Map<string, Seg[]>();
+    for (const s of all) bySession.set(s.session, [...(bySession.get(s.session) ?? []), s]);
+    expect(bySession.size).toBe(played.length);
+    for (const parts of bySession.values()) {
+      parts.sort((x, y) => x.part - y.part);
+      const p = played.find((x) => x.userId === parts[0]!.userId && x.start === parts[0]!.startedAt)!;
+      const earned = parts.reduce((n, s) => n + (Array.isArray(s.wallet.coins.ins) ? 0 : (s.wallet.coins.ins.play ?? 0)), 0);
+      expect(earned).toBe(p.coinsEarned);
+      expect(parts[0]!.wallet.xp.start).toBe(p.xpStart);
+      expect(parts[parts.length - 1]!.wallet.xp.end).toBe(p.xpEnd);
+      expect(parts.filter((s) => s.final)).toHaveLength(1);
+      expect(parts[parts.length - 1]!.final).toBe(true);
+    }
+  });
+
+  it('mixes in Studio test sessions, crashes and duplicated writes when asked', () => {
+    const all = segs(sessionLogEntries(sessionsOf(), { seed: 5, testSessions: 3, crashFraction: 0.5, duplicateFraction: 0.5 }));
+    const studio = all.filter((s) => s.server.startsWith('studio-'));
+    expect(studio.length).toBeGreaterThan(0);
+    expect(studio.every((s) => s.userId < 0)).toBe(true);
+    expect(all.length).toBeGreaterThan(new Set(all.map((s) => `${s.session}:${s.part}`)).size);
+    const finals = new Set(all.filter((s) => s.final).map((s) => s.session));
+    expect(new Set(all.map((s) => s.session)).size).toBeGreaterThan(finals.size);
   });
 });

@@ -29,6 +29,8 @@ export interface GenerateOptions {
   now: number;
   keyTemplate: string;
   envelope: 'raw' | 'documentservice';
+  /** Called once per simulated play session, e.g. to write session telemetry. */
+  onSession?: (s: DemoSession) => void;
 }
 
 export interface TickOptions {
@@ -37,6 +39,30 @@ export interface TickOptions {
   seed: number;
   /** Unix seconds for the new "now". */
   now: number;
+  /** Returning players' first session starts within this many days before `now` (default 6). */
+  spreadDays?: number;
+  /** Called once per simulated play session, e.g. to write session telemetry. */
+  onSession?: (s: DemoSession) => void;
+}
+
+/** What one play session did to a record: the raw material of the demo's session telemetry. */
+export interface DemoSession {
+  userId: number;
+  start: number;
+  seconds: number;
+  xpStart: number;
+  xpEnd: number;
+  coinsStart: number;
+  coinsEnd: number;
+  coinsEarned: number;
+  coinsSpent: number;
+  gemsStart: number;
+  gemsEnd: number;
+  enemies: number;
+  distance: number;
+  finds: { id: string; at: number }[];
+  quests: { id: string; at: number }[];
+  levels: { level: number; at: number }[];
 }
 
 /** Small deterministic PRNG (mulberry32). */
@@ -86,21 +112,46 @@ function pushEvent(r: DemoRecord, t: string, d: string | number, ts: number): vo
   if (r.recentEvents.length > 10) r.recentEvents.splice(0, r.recentEvents.length - 10);
 }
 
-/** Simulate a play session of `seconds` starting at `start`, mutating the record. */
-function playSession(r: DemoRecord, rand: () => number, start: number, seconds: number): void {
+/** Simulate a play session of `seconds` starting at `start`, mutating the record. Returns what it did. */
+function playSession(r: DemoRecord, rand: () => number, start: number, seconds: number, userId: number): DemoSession {
   const end = start + seconds;
+  const out: DemoSession = {
+    userId,
+    start,
+    seconds,
+    xpStart: r.stats.xp,
+    xpEnd: 0,
+    coinsStart: r.stats.coins,
+    coinsEnd: 0,
+    coinsEarned: Math.floor(seconds / 10),
+    coinsSpent: 0,
+    gemsStart: r.stats.gems,
+    gemsEnd: 0,
+    enemies: Math.floor(seconds / 60),
+    distance: 0,
+    finds: [],
+    quests: [],
+    levels: [],
+  };
   r.profile.playtimeSeconds += seconds;
   r.profile.lastSeenAt = end;
-  r.stats.distance += Math.floor(seconds * (0.5 + rand()));
-  r.stats.enemiesDefeated += Math.floor(seconds / 60);
-  r.stats.coins += Math.floor(seconds / 10) - Math.floor(rand() * seconds / 20);
+  const distance = Math.floor(seconds * (0.5 + rand()));
+  r.stats.distance += distance;
+  out.distance = distance;
+  r.stats.enemiesDefeated += out.enemies;
+  r.stats.coins += out.coinsEarned - Math.floor(rand() * seconds / 20);
   if (r.stats.coins < 0) r.stats.coins = 0;
+  out.coinsSpent = out.coinsStart + out.coinsEarned - r.stats.coins;
   if (rand() < 0.1) r.stats.gems += 1;
 
   const before = levelForXp(r.stats.xp);
   r.stats.xp += Math.floor(seconds * (0.3 + rand() * 0.7));
   const after = levelForXp(r.stats.xp);
-  for (let l = before + 1; l <= after; l++) pushEvent(r, 'lvl', l, start + Math.floor((seconds * (l - before)) / (after - before + 1)));
+  for (let l = before + 1; l <= after; l++) {
+    const at = start + Math.floor((seconds * (l - before)) / (after - before + 1));
+    pushEvent(r, 'lvl', l, at);
+    out.levels.push({ level: l, at });
+  }
 
   // Collection: find some items.
   const coll = asMap(r.collection);
@@ -108,6 +159,7 @@ function playSession(r: DemoRecord, rand: () => number, start: number, seconds: 
   for (let i = 0; i < finds; i++) {
     const id = `item_${String(1 + Math.floor(rand() * ITEM_COUNT)).padStart(3, '0')}`;
     const ts = start + Math.floor(rand() * seconds);
+    out.finds.push({ id, at: ts });
     const existing = coll[id];
     if (existing) existing.count += 1;
     else {
@@ -125,6 +177,7 @@ function playSession(r: DemoRecord, rand: () => number, start: number, seconds: 
     const at = start + Math.floor(rand() * seconds);
     completed[q] = { at, count: 1 };
     pushEvent(r, 'quest', q, at);
+    out.quests.push({ id: q, at });
     if (q === 'q_intro') r.flags.tutorialDone = true;
     if (q === 'q_join_guild') r.flags.joinedGuild = true;
     const areas = asMap(r.progress.areas);
@@ -141,6 +194,11 @@ function playSession(r: DemoRecord, rand: () => number, start: number, seconds: 
       r.inventory.slots[i] = { itemId: `item_${String(1 + Math.floor(rand() * ITEM_COUNT)).padStart(3, '0')}`, qty: 1 + Math.floor(rand() * 5) };
     }
   }
+  out.xpEnd = r.stats.xp;
+  out.coinsEnd = r.stats.coins;
+  out.gemsEnd = r.stats.gems;
+  out.finds.sort((a, b) => a.at - b.at);
+  return out;
 }
 
 function newRecord(createdAt: number): DemoRecord {
@@ -190,7 +248,8 @@ export function generateDataset(opts: GenerateOptions): DemoEntry[] {
     let t = createdAt;
     for (let s = 0; s < sessions && t < opts.now; s++) {
       const len = 300 + Math.floor(rand() * 3000);
-      playSession(record, rand, t, len);
+      const played = playSession(record, rand, t, len, userId);
+      opts.onSession?.(played);
       t += len + Math.floor(rand() * 5 * DAY);
     }
     record.flags.premium = rand() < 0.08;
@@ -311,12 +370,18 @@ export function tickDataset(entries: DemoEntry[], opts: TickOptions): number {
     const sessions = 1 + Math.floor(rand() * 4);
     // Sessions happen after the player's previous activity, so revision times stay
     // monotonic per player, as they are for real DataStore writes.
-    let t = Math.max(opts.now - Math.floor(rand() * 6 * DAY), record.profile.lastSeenAt + 60);
+    // Nothing is played after `now`: the world has only advanced that far.
+    let t = Math.max(opts.now - Math.floor(rand() * (opts.spreadDays ?? 6) * DAY), record.profile.lastSeenAt + 60);
+    let played = 0;
     for (let s = 0; s < sessions; s++) {
       const len = 300 + Math.floor(rand() * 3000);
-      playSession(record, rand, t, len);
+      if (t + len > opts.now) break;
+      const session = playSession(record, rand, t, len, e.userId);
+      opts.onSession?.(session);
+      played++;
       t += len + Math.floor(rand() * DAY);
     }
+    if (!played) continue;
     const lastSeen = record.profile.lastSeenAt;
     // Keep the previous state as revision history (newest first, capped like the real 30-day window).
     e.revisions = [{ revisionId: e.revisionId, revisionCreateTime: e.revisionCreateTime, value: previousValue }, ...(e.revisions ?? [])].slice(0, 30);

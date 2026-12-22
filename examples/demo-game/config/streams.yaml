@@ -1,0 +1,57 @@
+# yaml-language-server: $schema=../../../schema/streams.json
+# Demo game: session telemetry written by the game servers.
+#
+# Each server writes one new key every few minutes, `<yyyy-mm-dd>/<server>/<n>`, holding
+# the session segments that closed since its last write, for whichever players were on
+# it. Keys are never rewritten. A session open 30 minutes or more is cut into segments
+# (`part` 1, 2, 3 ...); the last carries `final: true`. Every number in a segment covers
+# that segment only. See sample-session-log.json for one key's value.
+- name: SessionLog
+  alias: sessions
+  envelope: raw
+
+  # List one UTC day at a time (`id.startsWith("2027-01-15/")`) instead of the whole
+  # store, starting a day before the previous run's last day.
+  discovery:
+    prefix: "{date}/"
+    lookbackDays: 1
+
+  # The value is {v, server, placeId, flushedAt, dropped, sessions: [...]}. The list is
+  # stored item by item; the rest is the batch header, available as $batch.
+  items: sessions
+
+  item:
+    # A retried write can land the same segment in two keys; the id makes it count once.
+    id: 'session & ":" & part'
+    userId: userId
+    start: { expr: startedAt, unit: seconds }
+    end: { expr: endedAt, unit: seconds }
+    # Segments of one session are combined into one row of stream_group.
+    group: session
+    seq: part
+    final: final
+
+  # Studio playtests run on servers named studio-...; their rows are test data.
+  test: '$contains($batch.server, /^studio-/)'
+  includeTest: false
+
+  # Every scalar leaf becomes a value: wallet.coins.ins.play, finds.item_007, fps.3 ...
+  # These are already columns (or are clock readings that do not add up), so leave them out.
+  flatten:
+    exclude: [userId, session, part, joinedAt, startedAt, endedAt, leftAt, final]
+
+  # A session's value is the sum of its segments' values, except readings taken at the
+  # start or end of a segment.
+  rollup:
+    default: sum
+    rules:
+      - { path: levelStart, fn: first }
+      - { path: levelEnd, fn: last }
+      - { path: "wallet.*.start", fn: first }
+      - { path: "wallet.*.end", fn: last }
+
+  # Each segment's `events` list: t = seconds since the session began.
+  events:
+    - key: session_events
+      unit: seconds
+      expr: 'events.{"type": k, "ts": $$.joinedAt + t, "data": id}'

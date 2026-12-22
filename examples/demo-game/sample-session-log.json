@@ -1,0 +1,125 @@
+{
+  "v": 1,
+  "server": "8647752b0085c32c9f0b63b82553e901",
+  "placeId": 424242,
+  "flushedAt": 1799506800,
+  "dropped": 0,
+  "sessions": [
+    {
+      "userId": 3065220,
+      "session": "d9394b74-03f4-dd79-7fd7-15e43975b5d1",
+      "part": 1,
+      "joinedAt": 1799506375,
+      "startedAt": 1799506375,
+      "endedAt": 1799506759,
+      "final": true,
+      "leftAt": 1799506759,
+      "device": "touch",
+      "levelStart": 7,
+      "levelEnd": 7,
+      "wallet": {
+        "coins": {
+          "start": 528,
+          "end": 560,
+          "ins": {
+            "play": 38
+          },
+          "outs": {
+            "shop": 6
+          }
+        },
+        "gems": {
+          "start": 0,
+          "end": 0,
+          "ins": [],
+          "outs": []
+        },
+        "xp": {
+          "start": 4383,
+          "end": 4649,
+          "ins": {
+            "play": 266
+          },
+          "outs": []
+        }
+      },
+      "combat": {
+        "enemiesDefeated": 6
+      },
+      "movement": {
+        "distance": 395
+      },
+      "finds": {
+        "item_005": 1
+      },
+      "fps": [
+        23,
+        32,
+        123,
+        126,
+        80
+      ],
+      "events": [
+        {
+          "t": 44,
+          "k": "find",
+          "id": "item_005"
+        }
+      ]
+    },
+    {
+      "userId": 289948,
+      "session": "2b848f0f-ad03-1d39-ebfd-05712b6119e6",
+      "part": 2,
+      "joinedAt": 1799503630,
+      "startedAt": 1799505600,
+      "endedAt": 1799505694,
+      "final": true,
+      "leftAt": 1799505694,
+      "device": "keyboard",
+      "levelStart": 13,
+      "levelEnd": 13,
+      "wallet": {
+        "coins": {
+          "start": 1690,
+          "end": 1697,
+          "ins": {
+            "play": 10
+          },
+          "outs": {
+            "shop": 3
+          }
+        },
+        "gems": {
+          "start": 0,
+          "end": 0,
+          "ins": [],
+          "outs": []
+        },
+        "xp": {
+          "start": 14540,
+          "end": 14587,
+          "ins": {
+            "play": 47
+          },
+          "outs": []
+        }
+      },
+      "combat": {
+        "enemiesDefeated": 2
+      },
+      "movement": {
+        "distance": 81
+      },
+      "finds": [],
+      "fps": [
+        0,
+        2,
+        8,
+        21,
+        63
+      ],
+      "events": []
+    }
+  ]
+}

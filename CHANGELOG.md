@@ -6,6 +6,10 @@
   is empty, missing, or newer than the cutoff, so the index can be configured before
   the game writes it. The mock server now lists a missing ordered datastore as empty,
   as Open Cloud does.
+- **Sync**: `pulse sync --since <time>` fetches only the players the last-login index
+  reports active since then. Like any completed run, it is the baseline for the next
+  plain run, so catch-ups chain; only `--full` (or no previous run at all) lists every
+  key, and a run that falls back to a full listing says why.
 
 ## 0.1.0 (2026-09-18)
 

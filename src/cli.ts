@@ -303,11 +303,14 @@ program
   .option('-c, --config <dir>', 'config directory (default: $PULSE_CONFIG_DIR or ./config)')
   .option('--fresh', 'start a new run instead of resuming a paused one', false)
   .option('--full', 'list every key even when a last-login index is configured', false)
+  .option('--since <time>', 'fetch only players the last-login index reports active since this ISO time')
   .option('--limit <n>', 'stop after n keys per datastore and leave the run paused (testing)')
   .option('--datastore <name...>', 'only sync these datastores')
   .option('--ignore-window', 'ignore the configured time-of-day window', false)
   .option('--database-url <url>', 'overrides DATABASE_URL')
-  .action(async (o: { config?: string; fresh: boolean; full: boolean; limit?: string; datastore?: string[]; ignoreWindow: boolean; databaseUrl?: string }) => {
+  .action(async (o: { config?: string; fresh: boolean; full: boolean; since?: string; limit?: string; datastore?: string[]; ignoreWindow: boolean; databaseUrl?: string }) => {
+    const since = o.since === undefined ? undefined : new Date(o.since);
+    if (since && Number.isNaN(since.getTime())) fail(new Error(`--since: not a date/time: ${o.since}`));
     const ctx = await openCloudContext(o.config, o.databaseUrl);
     try {
       const result = await runSync({
@@ -318,6 +321,7 @@ program
         log: logger,
         fresh: o.fresh,
         full: o.full,
+        since,
         limit: o.limit ? Number(o.limit) : undefined,
         datastores: o.datastore,
         signal: ctx.signal,

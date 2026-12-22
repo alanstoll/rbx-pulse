@@ -30,6 +30,11 @@ export interface SyncOptions {
   ignoreWindow?: boolean;
   /** List every key even when a last-login index is configured. */
   full?: boolean;
+  /**
+   * Fetch only players the index reports active since this instant, whatever earlier runs
+   * covered. Like any completed run, it is the baseline for the next plain run.
+   */
+  since?: Date;
   progressIntervalMs?: number;
   /** Source of "now" for run and observation times (the demo seeder replays past weeks). */
   clock?: () => Date;
@@ -53,6 +58,8 @@ export async function runSync(opts: SyncOptions): Promise<SyncResult> {
   const clock = opts.clock ?? (() => new Date());
   const hash = configHash(config);
   const startedAt = Date.now();
+  if (opts.since && !config.game.sync.index) throw new Error('--since needs sync.index (a last-login index) in game.yaml');
+  if (opts.since && opts.full) throw new Error('--since and --full are mutually exclusive');
 
   await store.pauseStaleRuns();
   let run = opts.fresh ? undefined : await store.findResumable(hash);
@@ -126,7 +133,11 @@ export async function runSync(opts: SyncOptions): Promise<SyncResult> {
         // New cursor: decide how this datastore's keys are found. Index mode needs a
         // previous completed listing of this very datastore to take its cutoff from.
         c = { done: false, index: 0, pages: 0, mode: 'full' };
-        if (index && !opts.full && discoveryOf(ds, config.game) === 'index') {
+        if (opts.since && discoveryOf(ds, config.game) === 'index') {
+          c.mode = 'index';
+          c.since = opts.since.toISOString();
+          c.explicitSince = true;
+        } else if (index && !opts.full && discoveryOf(ds, config.game) === 'index') {
           const last = await store.lastCompletedFor(ds.name);
           if (last) {
             const cutoff = last.getTime() - index.marginMinutes * 60_000;
@@ -139,6 +150,8 @@ export async function runSync(opts: SyncOptions): Promise<SyncResult> {
               c.mode = 'index';
               c.since = new Date(cutoff).toISOString();
             }
+          } else {
+            log.info(`${ds.name}: no completed run to continue from; full listing`);
           }
         }
         cursor.datastores[ds.name] = c;

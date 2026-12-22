@@ -72,6 +72,12 @@ Until then, including while the index is empty, it lists every key. Once the gam
 ships, the next full run becomes the baseline. When you publish, restart or migrate
 servers: old servers keep running old code and never write the index.
 
+`pulse sync --since <time>` fetches only the players the index reports active since
+then. Like any completed run, it is the baseline for the next plain run, which continues
+from its start minus the margin. Choose a time no later than the previous run's start
+minus the margin, or players active in between are skipped until they log in again.
+Run `--full` when you want every key re-read.
+
 Game side, the write is one line per login, for example
 `OrderedDataStore:SetAsync(tostring(userId), os.time())`, budgeted like any other
 DataStore write.

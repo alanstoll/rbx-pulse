@@ -127,6 +127,31 @@ describe.skipIf(!url)('phase 5: index sync, backfill, enrich (Postgres integrati
     expect(ready.stats.checked).toBe(0);
   });
 
+  it('--since fetches just the index since then and the next plain run continues from it', async () => {
+    const cfg: PulseConfig = { ...config, game: { ...config.game, sync: { ...config.game.sync, index: { ...config.game.sync.index!, orderedDatastore: 'CatchUp' } } } };
+    // The index went live a month after the previous run; these runs happen a month later still.
+    const shipped = Math.floor(Date.now() / 1000) + 30 * 86400;
+    const later = () => new Date((shipped + 30 * 86400) * 1000);
+    const run = async (since?: Date) => {
+      const c = client();
+      return runSync({ config: cfg, store: new SyncStore(pool), client: c.client, limiter: c.limiter, log: { info: () => {}, warn: () => {} }, ignoreWindow: true, since, clock: later });
+    };
+    const active = lastLoginIndex(await readDataset(dir, 'PlayerData')).slice(0, 3);
+    await writeOrderedIndex(dir, 'CatchUp', active.map((e, i) => ({ key: e.key, value: shipped + i })));
+
+    const catchUp = await run(new Date(shipped * 1000));
+    expect(catchUp.status).toBe('completed');
+    expect(catchUp.stats.mode).toBe('index');
+    expect(catchUp.stats.checked).toBe(3);
+
+    // The next plain run takes its cutoff from the catch-up (its start minus the margin).
+    // No one has logged in since, so it reads nothing, and nothing is listed in full.
+    const next = await run();
+    expect(next.stats.mode).toBe('index');
+    expect(next.stats.since).toBe(new Date(later().getTime() - cfg.game.sync.index!.marginMinutes * 60_000).toISOString());
+    expect(next.stats.checked).toBe(0);
+  });
+
   it('backfill adds earlier snapshots from revision history and the pipeline rebuilds versions', async () => {
     const before = await count('SELECT count(*) AS n FROM snapshot');
     const withHistory = (await readDataset(dir, 'PlayerData')).filter((e) => (e.revisions?.length ?? 0) > 0).length;

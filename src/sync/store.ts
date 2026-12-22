@@ -18,6 +18,8 @@ export interface DatastoreCursor {
   mode?: 'full' | 'index';
   /** Index mode: only players active since this instant (ISO) were fetched. */
   since?: string;
+  /** `since` was given explicitly (`--since`). Informational: such a run is still the next run's baseline. */
+  explicitSince?: boolean;
 }
 
 export interface SyncCursor {
@@ -89,7 +91,8 @@ export class SyncStore {
   /**
    * Start time of the most recent completed run that finished listing this datastore,
    * for incremental syncs. Tracked per datastore so that adding a store, or a run
-   * restricted with --datastore, never moves another store's cutoff.
+   * restricted with --datastore, never moves another store's cutoff. A `--since` run counts:
+   * the next plain run continues from wherever the last one ended.
    */
   async lastCompletedFor(datastore: string): Promise<Date | undefined> {
     const r = await this.pool.query<{ started_at: Date }>(
